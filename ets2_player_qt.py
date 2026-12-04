@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 40    # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 41   # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -166,7 +166,10 @@ WP_MODES = ["每首歌換一張", "每 30 分鐘換一張", "每 1 小時換一�
 WP_INTERVAL = {"每 30 分鐘換一張": 1800, "每 1 小時換一張": 3600}
 RECENT_SORT = "最近新增(7天)"
 RECENT_DAYS = 7
-SORTS = ["常聽榜", "近期熱門(30天)", "最近播放", RECENT_SORT, "從沒聽過", "跳過最多", COLD_SORT, "資料夾順序"]
+FAV_SORT = "⭐ 最愛"                                  # 只看標了 ★ 的歌
+PICK_SORT = "🔥 主打(我挑的)"                          # 只看標了 🔥 的歌 (🔥 一定也是 ★，是最愛裡面「最近主打」的小集合)
+TOP_SORTS = {"🔥 主打(常聽前20)": 20, "🔥 主打(常聽前50)": 50}     # 自動主打: 累計播放次數最多的前 N 首，不用自己標
+SORTS = ["常聽榜", FAV_SORT, PICK_SORT, *TOP_SORTS, "近期熱門(30天)", "最近播放", RECENT_SORT, "從沒聽過", "跳過最多", COLD_SORT, "資料夾順序"]
 V_SORTS = [("name", "名稱 (預設)"), ("size_desc", "檔案大小：大 → 小"), ("size_asc", "檔案大小：小 → 大"),
            ("ctime_desc", "建立日期：新 → 舊"), ("ctime_asc", "建立日期：舊 → 新")]     # 影片清單的排序方式
 
@@ -428,7 +431,57 @@ class Stats:
             fid TEXT PRIMARY KEY, path TEXT, plays INTEGER DEFAULT 0,
             skips INTEGER DEFAULT 0, last_played REAL DEFAULT 0)""")
         self.db.execute("CREATE TABLE IF NOT EXISTS play_log(fid TEXT, ts REAL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS favs(fid TEXT PRIMARY KEY, added REAL)")        # ★ 最愛
+        self.db.execute("CREATE TABLE IF NOT EXISTS picks(fid TEXT PRIMARY KEY, added REAL)")       # 🔥 主打 (我挑的)，一定也在最愛裡
         self.db.commit()
+        self.favs = {r[0] for r in self.db.execute("SELECT fid FROM favs")}                         # 放在記憶體裡，畫清單時查起來很快
+        self.picks = {r[0] for r in self.db.execute("SELECT fid FROM picks")}
+
+    def toggle_fav(self, fid):
+        """★ 加入 / 移出最愛。移出最愛時，主打也一起拿掉。回傳現在是不是最愛"""
+        if fid in self.favs:
+            self.favs.discard(fid)
+            self.picks.discard(fid)
+            self.db.execute("DELETE FROM favs WHERE fid=?", (fid,))
+            self.db.execute("DELETE FROM picks WHERE fid=?", (fid,))
+            on = False
+        else:
+            self.favs.add(fid)
+            self.db.execute("INSERT OR REPLACE INTO favs VALUES(?,?)", (fid, time.time()))
+            on = True
+        self.db.commit()
+        return on
+
+    def toggle_pick(self, fid):
+        """🔥 設為 / 取消主打。設為主打時，沒有 ★ 的會順便標上 ★。回傳現在是不是主打"""
+        if fid in self.picks:
+            self.picks.discard(fid)
+            self.db.execute("DELETE FROM picks WHERE fid=?", (fid,))
+            on = False
+        else:
+            self.picks.add(fid)
+            self.db.execute("INSERT OR REPLACE INTO picks VALUES(?,?)", (fid, time.time()))
+            if fid not in self.favs:
+                self.favs.add(fid)
+                self.db.execute("INSERT OR REPLACE INTO favs VALUES(?,?)", (fid, time.time()))
+            on = True
+        self.db.commit()
+        return on
+
+    def clear_picks(self):
+        self.picks.clear()
+        self.db.execute("DELETE FROM picks")
+        self.db.commit()
+
+    def top_fids(self, present, n):
+        """累計播放次數最多的前 n 首 (只算現在清單裡還在的歌，次數一樣就比較近播過的)"""
+        out = set()
+        for (fid,) in self.db.execute("SELECT fid FROM songs WHERE plays>0 ORDER BY plays DESC, last_played DESC"):
+            if fid in present:
+                out.add(fid)
+                if len(out) >= n:
+                    break
+        return out
 
     _FID_CACHE = {}          # (路徑, 大小, 修改時間) -> 辨識值。同一個檔案沒變，重掃時就不用再讀 64KB (外接硬碟特別有感)
 
@@ -4001,6 +4054,7 @@ class ShareDialog(QDialog):
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Unchecked)
             it.setData(Qt.UserRole, path)
+            it.setData(Qt.UserRole + 1, fid)
             self.lst.addItem(it)
         self.lst.itemChanged.connect(self._recount)
         v.addWidget(self.lst, 1)
@@ -4011,6 +4065,12 @@ class ShareDialog(QDialog):
         b = QPushButton("全不選")
         b.clicked.connect(lambda: self._set_all(False))
         r.addWidget(b)
+        st = getattr(player, "stats", None)
+        if st is not None:
+            for txt, getter in (("只選最愛", lambda: st.favs), ("只選主打", lambda: st.picks)):
+                b = QPushButton(txt)
+                b.clicked.connect(lambda _=False, g=getter: self._select_fids(g()))
+                r.addWidget(b)
         if os.name == "nt":
             b = QPushButton("🛡 防火牆")
             b.setToolTip("手機連不進來時按這個: 加入 / 移除 Windows 防火牆「允許這個程式接受連入」的規則")
@@ -4083,6 +4143,15 @@ class ShareDialog(QDialog):
             it = self.lst.item(i)
             if not it.isHidden():
                 it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.lst.blockSignals(False)
+        self._recount()
+
+    def _select_fids(self, fids):
+        """只勾這些歌 (其他的取消勾選)"""
+        self.lst.blockSignals(True)
+        for i in range(self.lst.count()):
+            it = self.lst.item(i)
+            it.setCheckState(Qt.Checked if it.data(Qt.UserRole + 1) in fids else Qt.Unchecked)
         self.lst.blockSignals(False)
         self._recount()
 
@@ -4483,6 +4552,10 @@ class Player(QWidget):
         sl.addWidget(self.search, 1)
         r1.addWidget(self.search_box, 1)
         self._apply_search()
+        self.count_lbl = QLabel("")
+        self.count_lbl.setObjectName("sub")
+        self.count_lbl.setToolTip("清單裡總共有幾首歌 (篩選或搜尋時，顯示 目前顯示 / 全部)")
+        r1.addWidget(self.count_lbl)
         self.share_btn = QPushButton("📱")
         self.share_btn.setObjectName("clockbtn")
         self.share_btn.setMinimumWidth(56)
@@ -4555,8 +4628,8 @@ class Player(QWidget):
         listp = self._panel()
         lv2 = QVBoxLayout(listp)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(4)
-        self.tree.setHeaderLabels(["#", "歌名", "次數", "跳過"])
+        self.tree.setColumnCount(6)
+        self.tree.setHeaderLabels(["#", "歌名", "次數", "跳過", "★", "🔥"])      # ★ = 最愛、🔥 = 主打: 點一下就切換
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
         self.tree.setAlternatingRowColors(False)
@@ -4567,10 +4640,17 @@ class Player(QWidget):
         hd.setSectionResizeMode(1, QHeaderView.Stretch)
         hd.setSectionResizeMode(2, QHeaderView.Fixed)
         hd.setSectionResizeMode(3, QHeaderView.Fixed)
+        hd.setSectionResizeMode(4, QHeaderView.Fixed)
+        hd.setSectionResizeMode(5, QHeaderView.Fixed)
         self.tree.setColumnWidth(0, 56)
         self.tree.setColumnWidth(2, 70)
         self.tree.setColumnWidth(3, 70)
-        self.tree.itemDoubleClicked.connect(lambda it, _c: self.play_index(it.data(0, Qt.UserRole)))
+        self.tree.setColumnWidth(4, 52)
+        self.tree.setColumnWidth(5, 52)
+        self.tree.itemDoubleClicked.connect(lambda it, c: self.play_index(it.data(0, Qt.UserRole)) if c not in (4, 5) else None)    # 快速連點 ★ / 🔥 不要變成播放
+        self.tree.itemClicked.connect(self._tree_clicked)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         lv2.addWidget(self.tree)
         self._marq_tree = HoverMarquee(self.tree, (1,))              # 右邊清單: 滑鼠指到太長的歌名就跑馬燈
         self._marq_fl = HoverMarquee(self.folder_list, (0,))         # 左邊資料夾樹: 同上
@@ -5370,17 +5450,75 @@ class Player(QWidget):
         elif mode == COLD_SORT:
             # 次數少的在前；次數一樣的，這次開程式期間用固定的隨機順序，避免每次都從同幾首開始
             items.sort(key=lambda t: (info[t[0]][0], self._rk.setdefault(t[0], random.random())))
+        elif mode in (FAV_SORT, PICK_SORT) or mode in TOP_SORTS:
+            if mode == FAV_SORT:
+                keep = self.stats.favs
+            elif mode == PICK_SORT:
+                keep = self.stats.picks
+            else:                                                          # 自動主打: 在「整個清單」裡取常聽前 N 首，再套用搜尋框
+                keep = self.stats.top_fids({fid for fid, _ in self.tracks}, TOP_SORTS[mode])
+            items = [t for t in items if t[0] in keep]
+            items.sort(key=lambda t: (-info[t[0]][0], -info[t[0]][2]))      # 次數多的在前，一樣就比較近播過的在前
         self.view = items
         self.tree.setUpdatesEnabled(False)
         self.tree.clear()
         for i, (fid, p) in enumerate(items):
             plays, skips, _ = info[fid]
-            it = QTreeWidgetItem([str(i + 1), os.path.splitext(os.path.basename(p))[0], str(plays), str(skips)])
+            it = QTreeWidgetItem([str(i + 1), os.path.splitext(os.path.basename(p))[0], str(plays), str(skips), "", ""])
             it.setData(0, Qt.UserRole, i)
             for c in (0, 2, 3):
                 it.setTextAlignment(c, Qt.AlignCenter)
+            self._fav_cells(it, fid)
             self.tree.addTopLevelItem(it)
         self.tree.setUpdatesEnabled(True)
+        self._update_count(len(items))
+
+    def _update_count(self, shown):
+        lbl = getattr(self, "count_lbl", None)
+        if lbl is not None:
+            total = len(self.tracks)
+            lbl.setText("共 %d 首" % total if shown == total else "顯示 %d / 共 %d 首" % (shown, total))
+
+    def _fav_cells(self, it, fid):
+        """這一列的 ★ / 🔥 兩格依目前狀態更新"""
+        fav, pick = fid in self.stats.favs, fid in self.stats.picks
+        it.setText(4, "★" if fav else "☆")
+        it.setText(5, "🔥" if pick else "·")
+        it.setForeground(4, QColor("#f5b301") if fav else QColor(140, 140, 150))
+        it.setForeground(5, QColor("#ff7a2f") if pick else QColor(140, 140, 150))
+        it.setTextAlignment(4, Qt.AlignCenter)
+        it.setTextAlignment(5, Qt.AlignCenter)
+
+    def _tree_clicked(self, it, col):
+        if col not in (4, 5):
+            return
+        idx = it.data(0, Qt.UserRole)
+        if isinstance(idx, int) and 0 <= idx < len(self.view):
+            self._toggle_mark(it, self.view[idx][0], col == 5)
+
+    def _toggle_mark(self, it, fid, pick):
+        (self.stats.toggle_pick if pick else self.stats.toggle_fav)(fid)
+        self._fav_cells(it, fid)                    # 只更新這一列；在「最愛」「主打」模式下，切換排序或搜尋時清單才會重新篩選
+
+    def _tree_menu(self, pos):
+        it = self.tree.itemAt(pos)
+        m = QMenu(self)
+        if it is not None:
+            idx = it.data(0, Qt.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self.view):
+                fid = self.view[idx][0]
+                m.addAction("☆ 移出最愛" if fid in self.stats.favs else "★ 加入最愛", lambda: self._toggle_mark(it, fid, False))
+                m.addAction("取消主打" if fid in self.stats.picks else "🔥 設為主打", lambda: self._toggle_mark(it, fid, True))
+                m.addSeparator()
+        n = len(self.stats.picks)
+        m.addAction("清空所有主打 (%d 首)" % n, self._clear_picks).setEnabled(n > 0)
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _clear_picks(self):
+        n = len(self.stats.picks)
+        if n and QMessageBox.question(self, "清空主打", "要把 %d 首主打都取消嗎？\n(它們還是留在最愛裡)" % n) == QMessageBox.Yes:
+            self.stats.clear_picks()
+            self.apply_sort()
 
     # ---------------- 播放 ----------------
     def play_index(self, idx, auto=False):
@@ -6558,6 +6696,7 @@ class Player(QWidget):
         self.video_box.setVisible(vid)
         self.sort_cb.setVisible(not vid)
         self.sort_lbl.setVisible(not vid)
+        self.count_lbl.setVisible(not vid)
         self._shuf_label()                           # 影片模式: 只有 照順序 / 平均亂跳
         self.stop_btn.setVisible(vid)
         self.list_btn.setVisible(vid)
