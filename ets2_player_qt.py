@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 42   # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 43     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -593,6 +593,8 @@ def load_cfg():
     c["lock"].setdefault("hash", "")
     c["lock"].setdefault("folders", [])
     c["lock"].setdefault("orig", {})
+    c["lock"].setdefault("open_until", 0)     # 臨時開放中: 到這個時間 (epoch 秒) 要藏回去；0 = 沒在開放。程式當機 / 被關掉時靠它，下次開啟才知道要立刻藏回去
+    c.setdefault("lock_open_min", 15)         # 臨時開放的分鐘數 (上次選的)
     c.setdefault("video_list_on", True)    # 影片模式: 右邊的播放清單是否顯示
     c.setdefault("video_open", None)       # 影片模式: 展開中的資料夾 (None = 第一次，頂層資料夾預設展開)
     c.setdefault("v_backend", "")           # 影片解碼後端: "" = Qt 預設 / ffmpeg / windows (Windows 內建)，改了要重開程式
@@ -4341,6 +4343,17 @@ class Player(QWidget):
         self._vdrawer_open = False    # 影片模式下，右邊「定時 / 報時」抽屜預設收起來 (只在這次執行期間記得，不存檔)
         self._added_cache = {}        # 路徑 -> 檔案建立時間 (「最近新增」用，這次執行期間快取)
         self._unlocked = False        # 資料夾鎖: 每次開程式都是「上鎖」狀態 (解鎖只在這次執行期間有效，不會存起來)
+        self._tmp_until = 0           # 臨時開放: 到這個時間 (epoch 秒) 自動藏回去；0 = 沒在開放
+        self._tmp_warned = False
+        self._tmp_box = None
+        self._tmp_timer = QTimer(self)
+        self._tmp_timer.setInterval(1000)
+        self._tmp_timer.timeout.connect(self._tmp_tick)
+        if self.cfg["lock"].get("open_until"):                # 上次開放到一半，程式就被關掉 / 當機了: 現在馬上藏回去
+            self._tmp_hide_disk()
+            self.cfg["lock"]["open_until"] = 0
+            save_cfg(self.cfg)
+        QApplication.instance().aboutToQuit.connect(self._tmp_shutdown)
 
         self.setWindowTitle(f"卡車播放器 v{VERSION}")
         self.resize(1280, 760)
@@ -4501,6 +4514,9 @@ class Player(QWidget):
         hl.addWidget(self.lock_toggle_m)
         hl.addWidget(bls)
         tl.addLayout(hl)
+        self.tmp_btn_m = QPushButton()
+        self.tmp_btn_m.clicked.connect(self._tmp_click)
+        tl.addWidget(self.tmp_btn_m)
         lv.addWidget(self.tools_box)
         body.addWidget(left)
 
@@ -4724,6 +4740,10 @@ class Player(QWidget):
         hl2.addWidget(self.lock_toggle_v)
         hl2.addWidget(bls2)
         vt.addLayout(hl2)
+        self.tmp_btn_v = QPushButton()
+        self.tmp_btn_v.clicked.connect(self._tmp_click)
+        vt.addWidget(self.tmp_btn_v)
+        self._tmp_btns = [self.tmp_btn_m, self.tmp_btn_v]
         self._lock_btns = [self.lock_toggle_m, self.lock_toggle_v]
         self._lock_ui()
         self.autopause_cb = QCheckBox("切到別的視窗就自動暫停")
@@ -6814,6 +6834,8 @@ class Player(QWidget):
             if os.path.isdir(p):
                 restore_on_disk(p, L["orig"].get(p, 0))
         L["folders"], L["orig"], L["salt"], L["hash"] = [], {}, "", ""
+        L["open_until"], self._tmp_until = 0, 0
+        self._tmp_timer.stop()
         save_cfg(self.cfg)
         self._unlocked = False
         self._lock_refresh()
@@ -6835,6 +6857,7 @@ class Player(QWidget):
             b.setText("🔒 重新上鎖" if self._unlocked else f"🔓 解鎖 ({n})")
             b.setEnabled(n > 0 or self._unlocked)
             b.setToolTip("按一下立刻把鎖定的資料夾藏起來" if self._unlocked else "輸入密碼，這次執行期間看得到被鎖的資料夾")
+        self._tmp_update_ui()
 
     def _lock_refresh(self):
         if self.cur and self._is_locked_path(self.cur[1]):
@@ -6844,6 +6867,9 @@ class Player(QWidget):
         self._lock_ui()
 
     def _lock_toggle(self):
+        if self._unlocked and self._tmp_until:
+            self._tmp_close()                          # 臨時開放中按「重新上鎖」: 連硬碟上的隱藏也一起恢復
+            return
         if self._unlocked:
             self._unlocked = False
             self._lock_refresh()
@@ -6854,6 +6880,169 @@ class Player(QWidget):
         if self._lock_ask_verify():
             self._unlocked = True
             self._lock_refresh()
+
+    # ---------------- 臨時開放: 輸入密碼後，被鎖的資料夾在硬碟上暫時看得到 (可以用檔案總管放新檔案進去)，時間到自動藏回去 ----------------
+    def _tmp_dirs(self):
+        return [p for p in self.cfg["lock"]["folders"] if os.path.isdir(p)]
+
+    def _tmp_hide_disk(self):
+        for p in self.cfg["lock"]["folders"]:
+            if os.path.isdir(p):
+                hide_on_disk(p)                        # 只把隱藏設回去，不動 orig (鎖之前的原始狀態)
+
+    def _tmp_update_ui(self):
+        left = max(0, int(self._tmp_until - time.time())) if self._tmp_until else 0
+        for b in getattr(self, "_tmp_btns", []):
+            if self._tmp_until:
+                b.setText("📂 開放中 %d:%02d" % (left // 60, left % 60))
+                b.setToolTip("被鎖的資料夾現在在硬碟上看得到。點一下: 打開資料夾 / 延長時間 / 立刻藏起來")
+                b.setEnabled(True)
+            else:
+                b.setText("📂 臨時開放…")
+                b.setToolTip("輸入密碼後，被鎖的資料夾在硬碟上暫時看得到，可以用檔案總管放新檔案進去；時間到自動藏回去")
+                b.setEnabled(bool(self.cfg["lock"]["folders"]))
+
+    def _tmp_click(self):
+        if not self._tmp_until:
+            self.lock_temp_open()
+            return
+        m = QMenu(self)
+        for p in self._tmp_dirs():
+            m.addAction("📂 打開 " + (os.path.basename(p.rstrip("\\/")) or p), lambda p=p: self._tmp_explore(p))
+        m.addSeparator()
+        m.addAction("⏱ 再延長 %d 分鐘" % int(self.cfg.get("lock_open_min", 15)), self._tmp_extend)
+        m.addAction("🔒 立刻重新上鎖", self._tmp_close)
+        m.exec(QCursor.pos())
+
+    def _tmp_explore(self, p):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(p)
+        except Exception:
+            pass
+
+    def lock_temp_open(self):
+        L = self.cfg["lock"]
+        if not L["folders"]:
+            QMessageBox.information(self, "資料夾鎖", "還沒有鎖定任何資料夾。\n請先按「⚙ 鎖定設定…」，打勾要鎖的資料夾。")
+            return
+        if not self._lock_auth():                      # 沒設過密碼會先設；這次已經解鎖過就免輸入
+            return
+        choices = ["5 分鐘", "15 分鐘", "30 分鐘", "60 分鐘"]
+        cur = "%d 分鐘" % int(self.cfg.get("lock_open_min", 15))
+        text, ok = QInputDialog.getItem(self, "臨時開放", "被鎖的資料夾要在硬碟上開放多久？\n時間到會自動藏回去 (剛好有檔案在複製的話，會先延後)。",
+                                        choices, choices.index(cur) if cur in choices else 1, False)
+        if not ok:
+            return
+        mins = int(text.split()[0])
+        self.cfg["lock_open_min"] = mins
+        for p in L["folders"]:
+            if os.path.isdir(p):
+                restore_on_disk(p, L["orig"].get(p, 0))          # 硬碟上恢復成鎖之前的樣子 = 檔案總管看得到
+        self._tmp_until = time.time() + mins * 60
+        L["open_until"] = self._tmp_until                        # 記下來: 程式中途被關掉，下次開啟會立刻藏回去
+        save_cfg(self.cfg)
+        self._tmp_warned = False
+        self._unlocked = True                                    # 播放器裡也一起解鎖，剛放進去的檔案馬上看得到
+        self._lock_refresh()
+        self._tmp_timer.start()
+        dirs = self._tmp_dirs()
+        if len(dirs) <= 3:
+            for p in dirs:
+                self._tmp_explore(p)                             # 順便幫你打開檔案總管
+
+    def _tmp_extend(self):
+        if not self._tmp_until:
+            return
+        self._tmp_until = max(self._tmp_until, time.time()) + int(self.cfg.get("lock_open_min", 15)) * 60
+        self.cfg["lock"]["open_until"] = self._tmp_until
+        save_cfg(self.cfg)
+        self._tmp_warned = False
+        self._tmp_update_ui()
+
+    def _tmp_close(self, notify=False):
+        if not self._tmp_until:
+            return
+        self._tmp_hide_disk()
+        self._tmp_until = 0
+        self.cfg["lock"]["open_until"] = 0
+        save_cfg(self.cfg)
+        self._tmp_timer.stop()
+        if self._tmp_box is not None:
+            try:
+                self._tmp_box.close()
+            except RuntimeError:
+                pass
+            self._tmp_box = None
+        self._unlocked = False
+        self._lock_refresh()                                     # 播放器裡重新上鎖 (正在播被鎖的內容會停掉)
+        if notify:
+            self._tmp_notify("臨時開放時間到了，被鎖的資料夾已經自動藏回去。")
+
+    def _tmp_notify(self, msg):
+        tray = getattr(self, "tray", None)
+        try:
+            if tray:
+                tray.showMessage(APP_NAME, msg, QSystemTrayIcon.Information, 6000)
+                return
+        except Exception:
+            pass
+        self.now_lbl.setText(msg)
+
+    def _tmp_busy(self):
+        """被鎖的資料夾裡，最近 60 秒內有檔案被新增或寫入 (多半是還在複製) → True。最多檢查 3 秒，檢查不完就當作沒有"""
+        limit, t0 = time.time() - 60, time.time()
+        for d in self._tmp_dirs():
+            for r, ds, fs in os.walk(d):
+                if time.time() - t0 > 3:
+                    return False
+                for n in [""] + ds + fs:
+                    try:
+                        st = os.stat(os.path.join(r, n) if n else r)
+                    except OSError:
+                        continue
+                    if max(st.st_mtime, st.st_ctime) > limit:
+                        return True
+        return False
+
+    def _tmp_tick(self):
+        if not self._tmp_until:
+            self._tmp_timer.stop()
+            return
+        left = self._tmp_until - time.time()
+        if left <= 0:
+            if self._tmp_busy():                                 # 有檔案剛被寫入 (可能還在複製大檔案): 先不藏，延後 5 分鐘
+                self._tmp_until = time.time() + 300
+                self.cfg["lock"]["open_until"] = self._tmp_until
+                save_cfg(self.cfg)
+                self._tmp_warned = False
+                self._tmp_notify("資料夾裡剛有檔案被寫入 (可能還在複製)，先延後 5 分鐘再藏起來。")
+            else:
+                self._tmp_close(notify=True)
+                return
+        elif left <= 60 and not self._tmp_warned:
+            self._tmp_warned = True
+            self._tmp_warn()
+        self._tmp_update_ui()
+
+    def _tmp_warn(self):
+        mins = int(self.cfg.get("lock_open_min", 15))
+        box = QMessageBox(QMessageBox.Information, "臨時開放", "被鎖的資料夾 1 分鐘後會自動藏回去。\n(如果正在播放裡面的歌或影片，也會停止播放)",
+                          QMessageBox.NoButton, self)
+        b = box.addButton("再延長 %d 分鐘" % mins, QMessageBox.AcceptRole)
+        box.addButton("知道了", QMessageBox.RejectRole)
+        box.buttonClicked.connect(lambda btn, b=b: self._tmp_extend() if btn is b else None)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        self._tmp_box = box
+        box.show()                                               # 不擋住畫面 (非強制回答)
+
+    def _tmp_shutdown(self):
+        """程式要關閉了: 還在臨時開放的話，先把資料夾藏回去 (關掉程式之後就沒人會倒數了)"""
+        if self._tmp_until:
+            self._tmp_hide_disk()
+            self._tmp_until = 0
+            self.cfg["lock"]["open_until"] = 0
+            save_cfg(self.cfg)
 
     def lock_manage(self):
         if not self._lock_auth():
@@ -6872,6 +7061,8 @@ class Player(QWidget):
             self._lock_apply(dlg.checked())
 
     def _lock_apply(self, checked):
+        if self._tmp_until:
+            self._tmp_close()                          # 改鎖定設定之前，先結束臨時開放 (把硬碟上的隱藏先恢復，免得狀態亂掉)
         L = self.cfg["lock"]
         old = {os.path.normcase(os.path.normpath(p)): os.path.normpath(p) for p in L["folders"]}
         new = {os.path.normcase(os.path.normpath(p)): os.path.normpath(p) for p in checked}
@@ -7551,6 +7742,7 @@ class Player(QWidget):
             return
         self._quitting = True
         self._save_mark("關閉程式")
+        self._tmp_shutdown()
         save_cfg(self.cfg)
         try:
             if self.tray:
