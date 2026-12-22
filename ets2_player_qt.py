@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 45     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 46     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -4354,11 +4354,26 @@ def friend_available():
         return False
 
 
+def _friend_fix_tls():
+    """打包成 EXE 後 Twisted 掃不到自己的外掛，wss:// 會出現 Unknown endpoint type: 'tls'，這裡手動補上"""
+    from twisted.internet import endpoints
+    from twisted.internet.interfaces import IStreamClientEndpointStringParserWithReactor as iface
+    original = endpoints.getPlugins
+
+    def get_plugins(interface, *args, **kwargs):
+        yield from original(interface, *args, **kwargs)
+        if interface is iface:
+            yield endpoints._TLSClientEndpointParser()
+
+    endpoints.getPlugins = get_plugins
+
+
 def friend_reactor():
     """Twisted 的事件迴圈 (magic-wormhole 靠它運作)，放在自己的背景執行緒跑，跟介面互不干擾"""
     with _friend_rx_lock:
         if _friend_rx["reactor"] is None:
             from twisted.internet import reactor
+            _friend_fix_tls()
             threading.Thread(target=reactor.run, kwargs={"installSignalHandlers": False}, daemon=True, name="friend-reactor").start()
             _friend_rx["reactor"] = reactor
         return _friend_rx["reactor"]
