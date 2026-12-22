@@ -5,3 +5,4 @@ keyboard
 edge-tts
 yt-dlp
 qrcode
+magic-wormhole

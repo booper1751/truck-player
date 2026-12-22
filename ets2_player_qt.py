@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 43     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 45     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -109,6 +109,9 @@ def ensure_deps():
     if importlib.util.find_spec("qrcode") is None:
         print("正在下載安裝 qrcode (分享到手機的 QR code 要用) ...")
         _pip("qrcode")
+    if importlib.util.find_spec("wormhole") is None:
+        print("正在下載安裝 magic-wormhole (傳歌給朋友要用，檔案比較大，要等一下) ...")
+        _pip("magic-wormhole")
     if importlib.util.find_spec("keyboard") is None:
         print("正在下載安裝 keyboard ...")
         _pip("keyboard")
@@ -593,6 +596,10 @@ def load_cfg():
     c["lock"].setdefault("hash", "")
     c["lock"].setdefault("folders", [])
     c["lock"].setdefault("orig", {})
+    c.setdefault("friend_dest", "")           # 傳歌給朋友: 收到的歌放哪 (空白 = 音樂資料夾裡的「朋友傳來的歌」)
+    c.setdefault("friend_scope", 0)           # 傳歌給朋友: 上次提供給朋友挑的範圍
+    c.setdefault("friend_rendezvous", "")     # 進階: 自己架的配對伺服器網址 (空白 = 預設的公開伺服器)
+    c.setdefault("friend_relay", "")          # 進階: 自己架的中繼伺服器 tcp:主機:埠 (空白 = 預設)
     c["lock"].setdefault("open_until", 0)     # 臨時開放中: 到這個時間 (epoch 秒) 要藏回去；0 = 沒在開放。程式當機 / 被關掉時靠它，下次開啟才知道要立刻藏回去
     c.setdefault("lock_open_min", 15)         # 臨時開放的分鐘數 (上次選的)
     c.setdefault("video_list_on", True)    # 影片模式: 右邊的播放清單是否顯示
@@ -4315,6 +4322,755 @@ class ShareDialog(QDialog):
         super().closeEvent(e)
 
 
+# ====================== 傳給朋友 (口令配對 + 端對端加密，用 magic-wormhole) ======================
+# 流程: 傳的人產生口令 → 朋友輸入口令 → 兩邊建立加密通道 → 傳的人把「歌單 (只有歌名和大小)」傳過去
+#       → 朋友自己搜尋、挑歌 → 傳的人看到「朋友要這 N 首」按同意 → 才開始一首一首傳 (每首都檢查雜湊值)。
+# 配對要靠一台公開的中繼伺服器 (magic-wormhole 社群架設的)，它只幫忙配對，看不到內容。
+import hashlib, uuid
+os.environ.setdefault("AUTOBAHN_USE_NVX", "0")       # autobahn 的加速模組 (NVX) 要在執行時讀 C 原始碼，打包成 EXE 後會找不到檔案而出錯；不用它只會稍微慢一點點
+
+FRIEND_APPID = "truckplayer.local/friend-songs/v1"
+FRIEND_RENDEZVOUS = "wss://relay.magic-wormhole.io/v1"
+FRIEND_TRANSIT_RELAY = "tcp:transit.magic-wormhole.io:4001"
+FRIEND_MAX_FILES = 50                      # 一次最多幾首
+FRIEND_MAX_BYTES = 500 * 1024 * 1024       # 一次最多多大
+FRIEND_CODE_WORDS = 4                      # 口令幾個字 (猜錯一次這次配對就作廢，4 個字已經非常安全)
+FRIEND_WAIT_S = 600                        # 傳的人等朋友連上來最久幾秒
+FRIEND_PICK_S = 1800                       # 等朋友挑歌 / 等你按同意最久幾秒
+FRIEND_PAIR_S = 120                        # 輸入口令之後，配對 + 建立加密通道最久幾秒 (超過就放棄)
+FRIEND_CATALOG_PART = 400                  # 歌單每個封包放幾首
+
+_FRIEND_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+_friend_rx = {"reactor": None}
+_friend_rx_lock = threading.Lock()
+
+
+def friend_available():
+    try:
+        import wormhole, twisted                      # noqa
+        from wormhole.transit import TransitSender    # noqa
+        return True
+    except Exception:
+        return False
+
+
+def friend_reactor():
+    """Twisted 的事件迴圈 (magic-wormhole 靠它運作)，放在自己的背景執行緒跑，跟介面互不干擾"""
+    with _friend_rx_lock:
+        if _friend_rx["reactor"] is None:
+            from twisted.internet import reactor
+            threading.Thread(target=reactor.run, kwargs={"installSignalHandlers": False}, daemon=True, name="friend-reactor").start()
+            _friend_rx["reactor"] = reactor
+        return _friend_rx["reactor"]
+
+
+def friend_safe_name(name):
+    """朋友傳來的檔名一律當成不可信: 只留檔名 (不准有路徑)、拿掉不合法字元、副檔名必須是音樂。不合格回傳 None"""
+    name = os.path.basename(str(name).replace("\\", "/"))
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in EXTS:
+        return None
+    stem = stem.strip(" .") or "歌曲"
+    if stem.split(".")[0].upper() in _FRIEND_RESERVED:
+        stem = "_" + stem
+    return stem[:120] + ext.lower()
+
+
+def friend_unique_path(folder, name):
+    p = os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while os.path.exists(p):                       # 不覆蓋已經有的檔案
+        p = os.path.join(folder, "%s (%d)%s" % (stem, n, ext))
+        n += 1
+    return p
+
+
+def friend_err_text(e):
+    n = type(e).__name__
+    s = str(e)
+    if n == "WrongPasswordError":
+        return "口令不對。為了安全，這次配對已經作廢，請傳的人重新產生一組新口令。"
+    if n in ("LonelyError",):
+        return "沒有等到對方，已經中斷。"
+    if n in ("ServerConnectionError", "ConnectionRefusedError", "DNSLookupError") or "ConnectError" in n or "Connection" in n and "refused" in s.lower():
+        return "連不上配對伺服器 (請確認網路，或是這個免費服務暫時掛了)。"
+    if n == "FriendError":
+        return s
+    if "stop producing" in s or n in ("ConnectionClosed", "ConnectionDone", "ConnectionLost"):
+        return "對方中途取消或斷線了。"
+    if n in ("BadHandshake", "TransitError", "ConnectionClosed", "ConnectionDone", "ConnectionLost"):
+        return "加密通道中斷了 (對方關掉、網路斷線，或雙方連不到彼此)。"
+    return "%s: %s" % (n, s) if s else n
+
+
+class FriendError(Exception):
+    pass
+
+
+def _jb(d):
+    return json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+class FriendSession:
+    """一次傳送。notify(事件, **內容) 會在背景執行緒被呼叫 (介面要自己轉回主執行緒)。
+    傳的人: start_send(items) → 事件 code / status / request (等你按同意) / progress / done / error
+    收的人: start_receive(code, folder) → 事件 status / catalog (歌單來了，請挑歌) / progress / done / error"""
+
+    def __init__(self, notify, rendezvous=None, relay=None, max_files=FRIEND_MAX_FILES, max_bytes=FRIEND_MAX_BYTES,
+                 wait_s=FRIEND_WAIT_S, pick_s=FRIEND_PICK_S, pair_s=FRIEND_PAIR_S):
+        self.notify = notify
+        self.rendezvous = rendezvous or FRIEND_RENDEZVOUS
+        self.relay = relay or FRIEND_TRANSIT_RELAY
+        self.max_files, self.max_bytes, self.wait_s, self.pick_s, self.pair_s = max_files, max_bytes, wait_s, pick_s, pair_s
+        self.reactor = friend_reactor()
+        self._w = None
+        self._conn = None
+        self._finished = False
+        self._waiter = None
+        self._timers = []
+        self._partial = None
+
+    # ---------------- 介面呼叫的 (任何執行緒都可以) ----------------
+    def start_send(self, items):
+        """items: [(顯示檔名, 完整路徑), ...]"""
+        self.reactor.callFromThread(self._launch, lambda: self._send_main(list(items)))
+
+    def start_receive(self, code, folder):
+        self.reactor.callFromThread(self._launch, lambda: self._recv_main(code.strip(), folder))
+
+    def approve(self, ok):
+        self.reactor.callFromThread(self._resolve, bool(ok))
+
+    def choose(self, ids):
+        self.reactor.callFromThread(self._resolve, list(ids) if ids else None)
+
+    def cancel(self, why="已取消"):
+        self.reactor.callFromThread(self._abort, why, False)
+
+    # ---------------- 內部 ----------------
+    def _say(self, event, **kw):
+        try:
+            self.notify(event, **kw)
+        except Exception:
+            pass
+
+    def _launch(self, make):
+        from twisted.internet import defer
+        defer.ensureDeferred(make()).addErrback(self._on_fail)
+
+    def _on_fail(self, f):
+        if not self._finished:
+            LOG.info("傳給朋友失敗: %r", f.value)
+            self._abort(friend_err_text(f.value), True)
+
+    def _cancel_timers(self):
+        for t in self._timers:
+            try:
+                if t.active():
+                    t.cancel()
+            except Exception:
+                pass
+        self._timers = []
+
+    def _close_all(self):
+        self._cancel_timers()
+        try:
+            if self._conn:
+                self._conn.close()
+        except Exception:
+            pass
+        w, self._w = self._w, None
+        if w:
+            try:
+                w.close().addErrback(lambda f: None)
+            except Exception:
+                pass
+        if self._partial:
+            try:
+                os.remove(self._partial)
+            except OSError:
+                pass
+            self._partial = None
+
+    def _abort(self, why, is_error):
+        if self._finished:
+            return
+        self._finished = True
+        d, self._waiter = self._waiter, None
+        self._close_all()
+        if d is not None and not d.called:
+            d.errback(FriendError(why))
+        self._say("error" if is_error else "cancelled", text=why)
+
+    def _finish_ok(self, **kw):
+        if self._finished:
+            return
+        self._finished = True
+        self._close_all()
+        self._say("done", **kw)
+
+    def _resolve(self, value):
+        d, self._waiter = self._waiter, None
+        if d is not None and not d.called:
+            d.callback(value)
+
+    def _wait_user(self, seconds, why):
+        from twisted.internet import defer
+        d = defer.Deferred()
+        self._waiter = d
+        self._timers.append(self.reactor.callLater(seconds, lambda: d.errback(FriendError(why)) if not d.called else None))
+        return d
+
+    async def _recv_json(self, maxlen=1 << 20):
+        rec = await self._conn.receive_record()
+        if not rec or rec[:1] != b"J" or len(rec) > maxlen:
+            raise FriendError("對方傳來不認得的資料，已中斷")
+        try:
+            return json.loads(rec[1:].decode("utf-8"))
+        except Exception:
+            raise FriendError("對方傳來不認得的資料，已中斷")
+
+    def _send_json(self, d):
+        self._conn.send_record(b"J" + _jb(d))
+
+    async def _open_channel(self, w, transit_cls, hints_from_peer_first):
+        """雙方各自把「怎麼連到我」的資訊透過配對通道交換，然後建立加密的直接連線 (連不到時走中繼)"""
+        t = transit_cls(self.relay, reactor=self.reactor)
+        t.set_transit_key(w.derive_key(FRIEND_APPID + "/transit-key", t.TRANSIT_KEY_LENGTH))
+        if hints_from_peer_first:
+            peer = json.loads(await w.get_message())
+            t.add_connection_hints(peer.get("transit", {}).get("hints-v1", []))
+        mine = {"transit": {"abilities-v1": t.get_connection_abilities(), "hints-v1": await t.get_connection_hints()}}
+        w.send_message(_jb(mine))
+        if not hints_from_peer_first:
+            peer = json.loads(await w.get_message())
+            t.add_connection_hints(peer.get("transit", {}).get("hints-v1", []))
+        self._conn = await t.connect()
+        w.close().addErrback(lambda f: None)
+        self._w = None
+
+    # ---------------- 傳的人 ----------------
+    async def _send_main(self, items):
+        import wormhole
+        from wormhole.transit import TransitSender
+        from twisted.protocols import basic
+        table = {}
+        for name, path in items:
+            try:
+                table[len(table)] = (name, path, os.path.getsize(path))
+            except OSError:
+                continue
+        if not table:
+            raise FriendError("沒有可以傳的歌")
+        w = self._w = wormhole.create(FRIEND_APPID, self.rendezvous, self.reactor)
+        w.allocate_code(FRIEND_CODE_WORDS)
+        code = await w.get_code()
+        self._timers.append(self.reactor.callLater(self.wait_s, self._abort, "等太久沒有人連上來，口令已失效", True))
+        self._say("code", code=code)
+        await w.get_verifier()                                      # 朋友輸入正確口令之後才會通過 (口令錯就丟 WrongPasswordError，整次作廢)
+        self._cancel_timers()
+        self._timers.append(self.reactor.callLater(self.pair_s, self._abort, "建立加密通道逾時 (雙方可能連不到彼此)", True))
+        self._say("status", text="朋友已連上，正在建立加密通道…")
+        await self._open_channel(w, TransitSender, False)
+        self._cancel_timers()
+        self._say("status", text="加密通道建立好了 (%s)，正在把歌單傳給朋友…" % self._conn.describe())
+
+        self._send_json({"t": "hello", "app": "truckplayer", "v": 1, "max_files": self.max_files, "max_bytes": self.max_bytes})
+        rows = [[i, n, s] for i, (n, _p, s) in table.items()]
+        parts = [rows[i:i + FRIEND_CATALOG_PART] for i in range(0, len(rows), FRIEND_CATALOG_PART)] or [[]]
+        for k, part in enumerate(parts):
+            self._send_json({"t": "catalog", "last": k == len(parts) - 1, "items": part})
+        self._say("status", text="已經把歌單傳給朋友 (%d 首)，等他挑歌…" % len(table))
+
+        self._timers.append(self.reactor.callLater(self.pick_s, self._abort, "等朋友挑歌等太久，已中斷", True))
+        sel = await self._recv_json()
+        self._cancel_timers()
+        if sel.get("t") == "bye":
+            raise FriendError("朋友沒有挑歌，結束了")
+        ids = sel.get("ids")
+        if sel.get("t") != "select" or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids) \
+                or len(set(ids)) != len(ids) or any(i not in table for i in ids) or not ids:
+            self._send_json({"t": "denied", "why": "挑歌的內容不正確"})
+            raise FriendError("朋友傳來的挑歌內容不正確，已拒絕")
+        total = sum(table[i][2] for i in ids)
+        if len(ids) > self.max_files or total > self.max_bytes:
+            self._send_json({"t": "denied", "why": "超過一次可以傳的上限 (%d 首 / %d MB)" % (self.max_files, self.max_bytes // 1048576)})
+            raise FriendError("朋友挑的歌超過上限 (%d 首，%.0f MB)，已拒絕" % (len(ids), total / 1048576))
+        self._say("request", count=len(ids), bytes=total, names=[table[i][0] for i in ids[:8]])
+        if not await self._wait_user(self.pick_s, "等你按同意等太久，已中斷"):
+            self._send_json({"t": "denied", "why": ""})
+            raise FriendError("你拒絕了這次傳送")
+        self._send_json({"t": "approved", "count": len(ids), "bytes": total})
+
+        done_bytes = 0
+        for n, fid in enumerate(ids, 1):
+            name, path, _ = table[fid]
+            try:
+                f = open(path, "rb")
+                size = os.fstat(f.fileno()).st_size
+            except OSError:
+                raise FriendError("讀不到檔案: %s" % name)
+            with f:
+                self._send_json({"t": "file", "id": fid, "name": name, "size": size})
+                h = hashlib.sha256()
+
+                def tf(data, h=h):
+                    nonlocal done_bytes
+                    h.update(data)
+                    done_bytes += len(data)
+                    self._say("progress", index=n, total=len(ids), name=name, done=done_bytes, all=total)
+                    return b"D" + data
+                if size:
+                    await basic.FileSender().beginFileTransfer(f, self._conn, transform=tf)
+                self._send_json({"t": "end", "id": fid, "sha256": h.hexdigest()})
+            ack = await self._recv_json()
+            if ack.get("t") != "ok" or ack.get("id") != fid:
+                raise FriendError("朋友那邊收「%s」失敗: %s" % (name, ack.get("why", "未知原因")))
+        self._send_json({"t": "done"})
+        try:
+            await self._recv_json()
+        except Exception:
+            pass
+        self._finish_ok(count=len(ids), bytes=total)
+
+    # ---------------- 收的人 ----------------
+    async def _recv_main(self, code, folder):
+        import wormhole
+        from wormhole.transit import TransitReceiver
+        os.makedirs(folder, exist_ok=True)
+        w = self._w = wormhole.create(FRIEND_APPID, self.rendezvous, self.reactor)
+        w.set_code(code)
+        self._timers.append(self.reactor.callLater(self.pair_s, self._abort, "配對逾時 (口令可能已經被用過、過期，或對方已經離開)", True))
+        self._say("status", text="正在用口令配對…")
+        await w.get_verifier()
+        self._say("status", text="配對成功，正在建立加密通道…")
+        await self._open_channel(w, TransitReceiver, True)
+        self._cancel_timers()
+        hello = await self._recv_json()
+        if hello.get("t") != "hello" or hello.get("app") != "truckplayer" or hello.get("v") != 1:
+            raise FriendError("對方不是同一種播放器，或版本不相容")
+        max_files = min(int(hello.get("max_files", self.max_files)), self.max_files)
+        max_bytes = min(int(hello.get("max_bytes", self.max_bytes)), self.max_bytes)
+        items = []
+        while True:
+            part = await self._recv_json()
+            if part.get("t") != "catalog" or not isinstance(part.get("items"), list):
+                raise FriendError("歌單格式不正確")
+            for row in part["items"]:
+                if isinstance(row, list) and len(row) == 3 and isinstance(row[0], int) and isinstance(row[2], int) and row[2] >= 0:
+                    safe = friend_safe_name(row[1])
+                    if safe:                                                   # 不是音樂檔的一律不顯示
+                        items.append((row[0], safe, row[2]))
+            if len(items) > 200000:
+                raise FriendError("歌單太大")
+            if part.get("last"):
+                break
+        self._say("catalog", items=items, max_files=max_files, max_bytes=max_bytes)
+        ids = await self._wait_user(self.pick_s, "等你挑歌等太久，已中斷")
+        if not ids:
+            self._send_json({"t": "bye"})
+            raise FriendError("你沒有挑歌，結束了")
+        known = {i: (n, s) for i, n, s in items}
+        total = sum(known[i][1] for i in ids if i in known)
+        if len(ids) > max_files or total > max_bytes or any(i not in known for i in ids):
+            raise FriendError("挑的歌超過上限 (最多 %d 首 / %d MB)" % (max_files, max_bytes // 1048576))
+        if shutil.disk_usage(folder).free < total + 100 * 1048576:
+            raise FriendError("硬碟空間不夠 (需要約 %.0f MB)" % (total / 1048576))
+        self._send_json({"t": "select", "ids": list(ids)})
+        self._say("status", text="已經告訴對方你挑了 %d 首，等他按同意…" % len(ids))
+        reply = await self._recv_json()
+        if reply.get("t") == "denied":
+            why = str(reply.get("why", ""))[:80]
+            raise FriendError("對方沒有同意傳送" + ("：" + why if why else ""))
+        if reply.get("t") != "approved":
+            raise FriendError("對方的回覆不正確")
+        got, got_bytes, saved = 0, 0, []
+        wanted = set(ids)
+        while True:
+            head = await self._recv_json()
+            if head.get("t") == "done":
+                break
+            if head.get("t") != "file" or head.get("id") not in known or not isinstance(head.get("size"), int):
+                raise FriendError("收到不在清單上的檔案，已中斷")
+            fid, size = head["id"], head["size"]
+            name = known[fid][0]
+            if fid not in wanted or size != known[fid][1]:                      # 只收「你挑的、而且大小跟歌單一樣」的檔案
+                raise FriendError("對方傳來的檔案和你挑的不一致，已中斷")
+            wanted.discard(fid)
+            part_path = os.path.join(folder, ".friend-%s.part" % uuid.uuid4().hex[:10])
+            self._partial = part_path
+            h = hashlib.sha256()
+            recvd = 0
+            with open(part_path, "wb") as out:
+                while recvd < size:
+                    rec = await self._conn.receive_record()
+                    if not rec or rec[:1] != b"D" or len(rec) - 1 > 1 << 20 or recvd + len(rec) - 1 > size:
+                        raise FriendError("收到的資料不正確，已中斷")
+                    out.write(rec[1:])
+                    h.update(rec[1:])
+                    recvd += len(rec) - 1
+                    got_bytes += len(rec) - 1
+                    self._say("progress", index=got + 1, total=len(ids), name=name, done=got_bytes, all=total)
+            end = await self._recv_json()
+            if end.get("t") != "end" or end.get("sha256") != h.hexdigest():
+                self._send_json({"t": "fail", "id": fid, "why": "檢查碼不符"})
+                raise FriendError("「%s」收到的內容有誤 (檢查碼不符)，已中斷" % name)
+            final = friend_unique_path(folder, name)
+            os.replace(part_path, final)
+            self._partial = None
+            saved.append(final)
+            got += 1
+            self._send_json({"t": "ok", "id": fid})
+        self._send_json({"t": "bye"})
+        self._finish_ok(count=got, bytes=got_bytes, folder=folder, files=saved)
+
+
+from PySide6.QtWidgets import QTabWidget, QProgressBar
+
+
+def _mb(n):
+    return "%.1f MB" % (n / 1048576)
+
+
+class FriendDialog(QDialog):
+    """傳歌給朋友 / 接收朋友的歌。兩邊都用同一個視窗: 一頁是「我要傳」，一頁是「我要收」"""
+    sig = Signal(str, dict)
+
+    def __init__(self, player):
+        super().__init__(player)
+        self.pl = player
+        self.setWindowTitle("👥 傳歌給朋友")
+        self.resize(640, 700)
+        self.s_sess = None           # 傳的人的 FriendSession
+        self.r_sess = None           # 收的人的 FriendSession
+        self.max_files, self.max_bytes = FRIEND_MAX_FILES, FRIEND_MAX_BYTES
+        self.sig.connect(self._on_event)
+        v = QVBoxLayout(self)
+        tabs = QTabWidget()
+        v.addWidget(tabs)
+        tabs.addTab(self._build_send(), "📤 我要傳給朋友")
+        tabs.addTab(self._build_recv(), "📥 我要接收")
+        note = QLabel("全程加密。配對要靠 magic-wormhole 社群提供的免費中繼伺服器 (它只幫忙配對，看不到內容；服務不保證一直都在)。"
+                      "每次最多 %d 首 / %d MB。只傳給你認識的朋友，並注意歌曲的版權。" % (FRIEND_MAX_FILES, FRIEND_MAX_BYTES // 1048576))
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#9aa0b5;")
+        v.addWidget(note)
+
+    # ===================== 傳的人 =====================
+    def _build_send(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        r = QHBoxLayout()
+        r.addWidget(QLabel("提供給朋友挑的歌:"))
+        self.s_scope = QComboBox()
+        tr = list(self.pl.tracks)
+        st = self.pl.stats
+        self._scopes = [("全部歌曲", tr), ("⭐ 最愛", [t for t in tr if t[0] in st.favs]),
+                        ("🔥 主打", [t for t in tr if t[0] in st.picks]), ("目前清單顯示的", list(getattr(self.pl, "view", []) or []))]
+        for name, lst in self._scopes:
+            self.s_scope.addItem("%s (%d 首)" % (name, len(lst)))
+        self.s_scope.setCurrentIndex(min(int(self.pl.cfg.get("friend_scope", 0)), len(self._scopes) - 1))
+        r.addWidget(self.s_scope, 1)
+        v.addLayout(r)
+        self.s_go = QPushButton("📤 開始分享 (產生口令)")
+        self.s_go.setMinimumHeight(38)
+        self.s_go.clicked.connect(self._s_start)
+        v.addWidget(self.s_go)
+        self.s_code = QLineEdit("")
+        self.s_code.setReadOnly(True)
+        self.s_code.setPlaceholderText("按「開始分享」之後，這裡會出現口令")
+        f = QFont(self.s_code.font())
+        f.setPointSize(15)
+        self.s_code.setFont(f)
+        rr = QHBoxLayout()
+        rr.addWidget(self.s_code, 1)
+        self.s_copy = QPushButton("複製")
+        self.s_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.s_code.text()))
+        rr.addWidget(self.s_copy)
+        v.addLayout(rr)
+        hint = QLabel("把口令貼給朋友 (只給他一個人)。口令只能用一次，%d 分鐘內有效。朋友輸入後，會看到你的歌單 (只有歌名和大小)，"
+                      "自己搜尋、挑歌，你按「同意」才會開始傳。" % (FRIEND_WAIT_S // 60))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa0b5;")
+        v.addWidget(hint)
+        self.s_stat = QLabel("")
+        self.s_stat.setWordWrap(True)
+        self.s_stat.setStyleSheet("font-size:14px;font-weight:bold;")
+        v.addWidget(self.s_stat)
+        self.s_box = QWidget()                                      # 朋友挑好歌之後，等你按同意
+        bl = QVBoxLayout(self.s_box)
+        self.s_req = QLabel("")
+        self.s_req.setWordWrap(True)
+        bl.addWidget(self.s_req)
+        rb = QHBoxLayout()
+        b = QPushButton("✅ 同意傳送")
+        b.setMinimumHeight(36)
+        b.clicked.connect(lambda: self._s_answer(True))
+        rb.addWidget(b)
+        b = QPushButton("❌ 拒絕")
+        b.setMinimumHeight(36)
+        b.clicked.connect(lambda: self._s_answer(False))
+        rb.addWidget(b)
+        bl.addLayout(rb)
+        self.s_box.hide()
+        v.addWidget(self.s_box)
+        self.s_bar = QProgressBar()
+        self.s_bar.hide()
+        v.addWidget(self.s_bar)
+        v.addStretch(1)
+        self.s_stop = QPushButton("⏹ 取消這次分享")
+        self.s_stop.clicked.connect(lambda: self.s_sess and self.s_sess.cancel("你取消了分享"))
+        self.s_stop.hide()
+        v.addWidget(self.s_stop)
+        return w
+
+    def _s_start(self):
+        idx = self.s_scope.currentIndex()
+        lst = self._scopes[idx][1]
+        items = [(os.path.basename(p), p) for _f, p in lst if os.path.isfile(p)]
+        if not items:
+            QMessageBox.information(self, "傳歌給朋友", "這個範圍裡沒有歌，請換一個範圍。")
+            return
+        self.pl.cfg["friend_scope"] = idx
+        save_cfg(self.pl.cfg)
+        self.s_go.setEnabled(False)
+        self.s_scope.setEnabled(False)
+        self.s_code.setText("")
+        self.s_stat.setText("正在向配對伺服器要口令…")
+        self.s_stop.show()
+        self.s_sess = FriendSession(lambda ev, **kw: self.sig.emit("s:" + ev, kw), rendezvous=self.pl.cfg.get("friend_rendezvous") or None,
+                                    relay=self.pl.cfg.get("friend_relay") or None)
+        self.s_sess.start_send(items)
+
+    def _s_answer(self, ok):
+        self.s_box.hide()
+        if self.s_sess:
+            self.s_sess.approve(ok)
+
+    def _s_reset(self, text):
+        self.s_stat.setText(text)
+        self.s_box.hide()
+        self.s_bar.hide()
+        self.s_stop.hide()
+        self.s_go.setEnabled(True)
+        self.s_scope.setEnabled(True)
+        self.s_code.setText("")
+        self.s_sess = None
+
+    # ===================== 收的人 =====================
+    def _build_recv(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.addWidget(QLabel("朋友給你的口令:"))
+        self.r_code = QLineEdit("")
+        self.r_code.setPlaceholderText("貼上口令，例如 7-crossover-clockwork-…")
+        f = QFont(self.r_code.font())
+        f.setPointSize(13)
+        self.r_code.setFont(f)
+        v.addWidget(self.r_code)
+        v.addWidget(QLabel("收到的歌放在:"))
+        rr = QHBoxLayout()
+        self.r_dir = QLineEdit(self.pl.cfg.get("friend_dest") or os.path.join(os.path.expanduser("~"), "Music", "朋友傳來的歌"))
+        rr.addWidget(self.r_dir, 1)
+        b = QPushButton("選擇…")
+        b.clicked.connect(self._r_pick_dir)
+        rr.addWidget(b)
+        v.addLayout(rr)
+        self.r_go = QPushButton("🔗 連線")
+        self.r_go.setMinimumHeight(38)
+        self.r_go.clicked.connect(self._r_start)
+        v.addWidget(self.r_go)
+        self.r_stat = QLabel("")
+        self.r_stat.setWordWrap(True)
+        self.r_stat.setStyleSheet("font-size:14px;font-weight:bold;")
+        v.addWidget(self.r_stat)
+        self.r_pick = QWidget()                                    # 歌單來了之後: 搜尋 + 挑歌
+        pl = QVBoxLayout(self.r_pick)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.r_search = QLineEdit("")
+        self.r_search.setPlaceholderText("🔍 搜尋歌名…")
+        self.r_search.textChanged.connect(self._r_filter)
+        pl.addWidget(self.r_search)
+        self.r_list = QListWidget()
+        self.r_list.itemChanged.connect(self._r_recount)
+        pl.addWidget(self.r_list, 1)
+        rb = QHBoxLayout()
+        b = QPushButton("全選 (目前搜尋到的)")
+        b.clicked.connect(lambda: self._r_set_all(True))
+        rb.addWidget(b)
+        b = QPushButton("全不選")
+        b.clicked.connect(lambda: self._r_set_all(False))
+        rb.addWidget(b)
+        rb.addStretch(1)
+        self.r_count = QLabel("")
+        rb.addWidget(self.r_count)
+        pl.addLayout(rb)
+        self.r_ask = QPushButton("📥 向朋友要這些歌")
+        self.r_ask.setMinimumHeight(38)
+        self.r_ask.clicked.connect(self._r_request)
+        pl.addWidget(self.r_ask)
+        self.r_pick.hide()
+        v.addWidget(self.r_pick, 1)
+        self.r_bar = QProgressBar()
+        self.r_bar.hide()
+        v.addWidget(self.r_bar)
+        v.addStretch(0)
+        rb2 = QHBoxLayout()
+        self.r_open = QPushButton("📂 打開資料夾")
+        self.r_open.clicked.connect(self._r_open_folder)
+        self.r_open.hide()
+        rb2.addWidget(self.r_open)
+        self.r_stop = QPushButton("⏹ 取消")
+        self.r_stop.clicked.connect(lambda: self.r_sess and self.r_sess.cancel("你取消了"))
+        self.r_stop.hide()
+        rb2.addWidget(self.r_stop)
+        v.addLayout(rb2)
+        self._r_folder = ""
+        return w
+
+    def _r_pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "選擇收歌的資料夾", self.r_dir.text())
+        if d:
+            self.r_dir.setText(d)
+
+    def _r_start(self):
+        code = self.r_code.text().strip()
+        folder = self.r_dir.text().strip()
+        if not re.fullmatch(r"\d+(-[A-Za-z]+)+", code):
+            QMessageBox.information(self, "傳歌給朋友", "口令的格式不對。請把朋友給的口令整串貼上 (像 7-crossover-clockwork-…)。")
+            return
+        if not folder:
+            return
+        self.pl.cfg["friend_dest"] = folder
+        save_cfg(self.pl.cfg)
+        self.r_go.setEnabled(False)
+        self.r_code.setEnabled(False)
+        self.r_open.hide()
+        self.r_pick.hide()
+        self.r_bar.hide()
+        self.r_stop.show()
+        self.r_stat.setText("正在連線…")
+        self._r_folder = folder
+        self.r_sess = FriendSession(lambda ev, **kw: self.sig.emit("r:" + ev, kw), rendezvous=self.pl.cfg.get("friend_rendezvous") or None,
+                                    relay=self.pl.cfg.get("friend_relay") or None)
+        self.r_sess.start_receive(code, folder)
+
+    def _r_filter(self, t):
+        t = t.strip().lower()
+        for i in range(self.r_list.count()):
+            it = self.r_list.item(i)
+            it.setHidden(bool(t) and t not in it.text().lower())
+
+    def _r_set_all(self, on):
+        self.r_list.blockSignals(True)
+        for i in range(self.r_list.count()):
+            it = self.r_list.item(i)
+            if not it.isHidden():
+                it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.r_list.blockSignals(False)
+        self._r_recount()
+
+    def _r_selected(self):
+        return [self.r_list.item(i) for i in range(self.r_list.count()) if self.r_list.item(i).checkState() == Qt.Checked]
+
+    def _r_recount(self, *_):
+        sel = self._r_selected()
+        n, total = len(sel), sum(it.data(Qt.UserRole + 1) for it in sel)
+        over = n > self.max_files or total > self.max_bytes
+        self.r_count.setText("已選 %d 首，約 %s　(上限 %d 首 / %d MB)" % (n, _mb(total), self.max_files, self.max_bytes // 1048576))
+        self.r_count.setStyleSheet("color:#ff6b6b;font-weight:bold;" if over else "")
+        self.r_ask.setEnabled(n > 0 and not over)
+
+    def _r_request(self):
+        sel = self._r_selected()
+        if not sel or not self.r_sess:
+            return
+        self.r_pick.hide()
+        self.r_stat.setText("已經告訴朋友你挑了 %d 首，等他按同意…" % len(sel))
+        self.r_sess.choose([it.data(Qt.UserRole) for it in sel])
+
+    def _r_open_folder(self):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(self._r_folder)
+        except Exception:
+            pass
+
+    def _r_reset(self, text):
+        self.r_stat.setText(text)
+        self.r_pick.hide()
+        self.r_bar.hide()
+        self.r_stop.hide()
+        self.r_go.setEnabled(True)
+        self.r_code.setEnabled(True)
+        self.r_sess = None
+
+    # ===================== 引擎事件 (從背景執行緒轉回主執行緒) =====================
+    def _on_event(self, name, kw):
+        side, ev = name.split(":", 1)
+        if side == "s":
+            if ev == "code":
+                self.s_code.setText(kw["code"])
+                self.s_stat.setText("口令好了，貼給朋友。等他連上來…")
+            elif ev == "status":
+                self.s_stat.setText(kw["text"])
+            elif ev == "request":
+                names = "、".join(os.path.basename(n) for n in kw["names"])
+                self.s_req.setText("朋友挑了 %d 首，約 %s：\n%s%s\n\n要傳給他嗎？" % (kw["count"], _mb(kw["bytes"]), names, "…" if kw["count"] > len(kw["names"]) else ""))
+                self.s_box.show()
+                self.s_stat.setText("朋友挑好歌了，請你確認。")
+                self.activateWindow()
+            elif ev == "progress":
+                self.s_bar.show()
+                self.s_bar.setMaximum(max(1, kw["all"]))
+                self.s_bar.setValue(kw["done"])
+                self.s_stat.setText("傳送中 %d / %d：%s" % (kw["index"], kw["total"], kw["name"]))
+            elif ev == "done":
+                self._s_reset("✅ 傳完了：%d 首，%s。口令已經失效。" % (kw["count"], _mb(kw["bytes"])))
+            elif ev in ("error", "cancelled"):
+                self._s_reset(("⛔ " if ev == "error" else "") + kw["text"])
+        else:
+            if ev == "status":
+                self.r_stat.setText(kw["text"])
+            elif ev == "catalog":
+                self.max_files, self.max_bytes = kw["max_files"], kw["max_bytes"]
+                self.r_list.blockSignals(True)
+                self.r_list.clear()
+                for i, name, size in sorted(kw["items"], key=lambda x: x[1].lower()):
+                    it = QListWidgetItem("%s　(%s)" % (os.path.splitext(name)[0], _mb(size)))
+                    it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                    it.setCheckState(Qt.Unchecked)
+                    it.setData(Qt.UserRole, i)
+                    it.setData(Qt.UserRole + 1, size)
+                    self.r_list.addItem(it)
+                self.r_list.blockSignals(False)
+                self.r_search.setText("")
+                self._r_recount()
+                self.r_stat.setText("朋友有 %d 首歌可以挑。搜尋、勾選想要的，按下面的按鈕。" % len(kw["items"]))
+                self.r_pick.show()
+            elif ev == "progress":
+                self.r_bar.show()
+                self.r_bar.setMaximum(max(1, kw["all"]))
+                self.r_bar.setValue(kw["done"])
+                self.r_stat.setText("接收中 %d / %d：%s" % (kw["index"], kw["total"], kw["name"]))
+            elif ev == "done":
+                self._r_reset("✅ 收到了：%d 首，%s。" % (kw["count"], _mb(kw["bytes"])))
+                self._r_folder = kw["folder"]
+                self.r_open.show()
+            elif ev in ("error", "cancelled"):
+                self._r_reset(("⛔ " if ev == "error" else "") + kw["text"])
+
+    def closeEvent(self, e):
+        for s in (self.s_sess, self.r_sess):
+            if s:
+                s.cancel("視窗關閉了")
+        super().closeEvent(e)
+
+
+
+
 class Player(QWidget):
     def __init__(self):
         super().__init__()
@@ -4579,6 +5335,13 @@ class Player(QWidget):
         self.share_btn.setToolTip("分享到手機: 勾選歌曲，手機掃 QR code 下載 (只在區域網路內，傳完自動關閉)")
         self.share_btn.clicked.connect(self.open_share)
         r1.addWidget(self.share_btn)
+        self.friend_btn = QPushButton("👥")
+        self.friend_btn.setObjectName("clockbtn")
+        self.friend_btn.setMinimumWidth(56)
+        self.friend_btn.setFixedHeight(32)
+        self.friend_btn.setToolTip("傳歌給朋友 / 接收朋友的歌: 用口令配對，朋友自己從你的歌單挑歌，你同意才傳")
+        self.friend_btn.clicked.connect(self.open_friend)
+        r1.addWidget(self.friend_btn)
         self.clock_btn = QPushButton("⏱")
         self.clock_btn.setObjectName("clockbtn")
         self.clock_btn.setMinimumWidth(96)
@@ -5362,6 +6125,18 @@ class Player(QWidget):
     # ---------------- 桌布幻燈片 ----------------
     def open_slideshow(self):
         SlideshowDialog(self).exec()
+
+    def open_friend(self):
+        if not friend_available():
+            QMessageBox.information(self, "傳歌給朋友", "缺少 magic-wormhole 套件。\n直接跑 .py 的話，程式重新啟動會自動安裝 (要有網路)；EXE 版請更新到有包含它的版本。")
+            return
+        dlg = getattr(self, "_friend", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        self._friend = FriendDialog(self)
+        self._friend.show()
 
     def open_share(self):
         if getattr(self, "_share", None) is not None and self._share.isVisible():
