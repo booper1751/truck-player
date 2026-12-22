@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 46     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 47     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -4330,7 +4330,7 @@ import hashlib, uuid
 os.environ.setdefault("AUTOBAHN_USE_NVX", "0")       # autobahn 的加速模組 (NVX) 要在執行時讀 C 原始碼，打包成 EXE 後會找不到檔案而出錯；不用它只會稍微慢一點點
 
 FRIEND_APPID = "truckplayer.local/friend-songs/v1"
-FRIEND_RENDEZVOUS = "wss://relay.magic-wormhole.io/v1"
+FRIEND_RENDEZVOUS = "ws://relay.magic-wormhole.io:4000/v1"
 FRIEND_TRANSIT_RELAY = "tcp:transit.magic-wormhole.io:4001"
 FRIEND_MAX_FILES = 50                      # 一次最多幾首
 FRIEND_MAX_BYTES = 500 * 1024 * 1024       # 一次最多多大
