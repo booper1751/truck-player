@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 47     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 48     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -5712,6 +5712,10 @@ class Player(QWidget):
         QProgressBar {{ background: rgba(255,255,255,40); border: none; border-radius: 4px; max-height: 8px; }}
         QProgressBar::chunk {{ background: {acc}; border-radius: 4px; }}
         QDialog {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); }}
+        QTabWidget::pane {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); border: 1px solid rgba(255,255,255,40); border-radius: 6px; }}
+        QTabWidget QStackedWidget > QWidget {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); }}
+        QTabBar::tab {{ background-color: rgba(0,0,0,70); color: {sub}; padding: 7px 16px; border-top-left-radius: 6px; border-top-right-radius: 6px; }}
+        QTabBar::tab:selected {{ background-color: {acc}; color: #ffffff; }}
         QTreeWidget::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid {sub}; background: rgba(0,0,0,60); }}
         QTreeWidget::indicator:checked {{ background: {acc}; border-color: {acc}; }}
         QTreeWidget::indicator:indeterminate {{ background: {sub}; border-color: {acc}; }}
