@@ -4,7 +4,7 @@
 全域快捷鍵: F9 上一首 / F10 播放暫停 / F11 下一首
 資料: 同資料夾的 player_config.json 與 player_stats.db (與舊 Tk 版共用，次數會保留)
 不會修改、搬動你的任何音樂檔。"""
-import ast, ctypes, datetime, hashlib, importlib, importlib.util, io, json, os, random, re, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request, zipfile
+import ast, atexit, ctypes, datetime, hashlib, importlib, importlib.util, io, json, os, random, re, shutil, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request, zipfile
 import logging, logging.handlers, unicodedata
 
 
@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 48     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 50     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -3797,6 +3797,91 @@ def lan_ip():
         s.close()
 
 
+def radmin_ip():
+    """Radmin VPN 給這台電腦的 26.x.x.x 位址；Radmin 沒開回傳 None"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("26.0.0.1", 1))
+        ip = s.getsockname()[0]
+        return ip if ip.startswith("26.") else None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+TUNNEL_MAX_S = 30 * 60        # 外網網址最多開多久
+CLOUDFLARED_API = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+CLOUDFLARED_ASSET = "cloudflared-windows-amd64.exe"
+
+
+def cloudflared_path():
+    """回傳 cloudflared.exe 的路徑；沒有就從 Cloudflare 官方 GitHub 下載，並核對 GitHub 公布的 SHA-256"""
+    path = os.path.join(HERE, "cloudflared.exe")
+    if os.path.isfile(path):
+        return path
+    req = urllib.request.Request(CLOUDFLARED_API, headers={"User-Agent": "TruckPlayer"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        info = json.load(r)
+    asset = next(a for a in info["assets"] if a["name"] == CLOUDFLARED_ASSET)
+    want = asset.get("digest") or ""
+    if not want.startswith("sha256:"):
+        raise RuntimeError("GitHub 沒有提供檢查碼，為了安全不下載")
+    tmp, h = path + ".part", hashlib.sha256()
+    with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as r, open(tmp, "wb") as f:
+        while True:
+            b = r.read(262144)
+            if not b:
+                break
+            h.update(b)
+            f.write(b)
+    if h.hexdigest() != want[7:]:
+        os.remove(tmp)
+        raise RuntimeError("下載的檔案檢查碼不符，已刪除")
+    os.replace(tmp, path)
+    return path
+
+
+class Tunnel:
+    """在背景開一條 Cloudflare Quick Tunnel。cb("url", 網址) 或 cb("fail", 原因)"""
+
+    def __init__(self, port, cb):
+        self.port, self.cb = port, cb
+        self.proc = None
+        self.closed = False
+        self.lock = threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            exe = cloudflared_path()
+            with self.lock:
+                if self.closed:
+                    return
+                self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:%d" % self.port],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             text=True, encoding="utf-8", errors="replace",
+                                             creationflags=0x08000000 if os.name == "nt" else 0)
+                atexit.register(self.stop)
+            got = False
+            for line in self.proc.stdout:              # 要一直讀，不然它的輸出塞滿會卡住
+                m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line)
+                if m and not got:
+                    got = True
+                    self.cb("url", m.group(0))
+            if not self.closed:
+                self.cb("fail", "通道中斷了" if got else "建立不了通道 (請確認網路，或晚點再試)")
+        except Exception as e:
+            if not self.closed:
+                self.cb("fail", str(e))
+
+    def stop(self):
+        with self.lock:
+            self.closed = True
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+
+
 FW_RULE = "TruckPlayerShare"
 
 
@@ -3899,7 +3984,13 @@ class _ShareHandler(http.server.BaseHTTPRequestHandler):
         sv = self.server
         try:
             ip = ipaddress.ip_address(self.client_address[0])
-            if not (ip.is_private or ip.is_loopback or ip.is_link_local):      # 只讓區域網路內的設備連，外面來的一律拒絕
+            if sv.mode == "radmin":                                            # 只讓 Radmin 網路裡的電腦連
+                allowed = ip in ipaddress.ip_network("26.0.0.0/8")
+            elif sv.mode == "tunnel":                                          # 只讓本機的通道程式連
+                allowed = ip.is_loopback
+            else:                                                              # 只讓區域網路內的設備連，外面來的一律拒絕
+                allowed = ip.is_private or ip.is_loopback or ip.is_link_local
+            if not allowed:
                 return self._send(403, "Forbidden")
         except ValueError:
             return self._send(403, "Forbidden")
@@ -3927,30 +4018,30 @@ class _ShareHandler(http.server.BaseHTTPRequestHandler):
                 mb = os.path.getsize(path) / 1048576
             except OSError:
                 mb = 0
-            if sv.done[i]:
+            if sv.done[i] and sv.once:
                 rows.append('<li class="ok">✔ %s <small>(已傳完)</small></li>' % _html.escape(name))
             else:
                 rows.append('<li><a class="dl" href="/d/%d?k=%s">%s</a> <small>%.1f MB</small></li>' % (i, sv.token, _html.escape(name), mb))
         page = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>傳歌到手機</title><style>
+<title>分享歌曲</title><style>
 body{font-family:system-ui,sans-serif;background:#16181f;color:#eee;margin:0;padding:16px;max-width:720px;margin:auto}
 h2{margin:6px 0 12px}ul{list-style:none;padding:0}li{padding:12px 4px;border-bottom:1px solid #2c3040;word-break:break-all}
 a{color:#9db7ff;text-decoration:none;font-size:17px}li.ok{color:#7ddc8a}small{color:#8a90a6}
 button{background:#6c63ff;color:#fff;border:0;border-radius:10px;padding:14px 18px;font-size:17px;width:100%%;margin:8px 0}
 p{color:#9aa0b5;font-size:14px}</style></head><body>
-<h2>📱 傳歌到手機</h2><button id="all">全部下載 (%d 首)</button>
-<p>點歌名可以一首一首下載。「全部下載」時，Chrome 可能會問要不要允許下載多個檔案，請按允許。每首歌只能下載一次。</p>
+<h2>🎵 分享歌曲</h2><button id="all">全部下載 (%d 首)</button>
+<p>點歌名可以一首一首下載。「全部下載」時，Chrome 可能會問要不要允許下載多個檔案，請按允許。%s</p>
 <ul>%s</ul>
 <script>document.getElementById('all').onclick=function(){var a=document.querySelectorAll('a.dl'),i=0;
 function nx(){if(i>=a.length)return;var x=document.createElement('a');x.href=a[i].href;x.download='';document.body.appendChild(x);x.click();x.remove();i++;setTimeout(nx,1500);}nx();};</script>
-</body></html>""" % (sum(1 for d in sv.done if not d), "".join(rows))
+</body></html>""" % (sum(1 for d in sv.done if not (d and sv.once)), "每首歌只能下載一次。" if sv.once else "分享停止前可以重複下載。", "".join(rows))
         self._send(200, page, "text/html; charset=utf-8")
 
     def _file(self, i):
         sv = self.server
         name, path = sv.files[i]
         with sv.lock:                                   # 一開始就占位: 同一首同時只讓一個連線下載，傳完 (done) 就永遠不能再下載
-            if sv.done[i] or sv.busy[i]:
+            if sv.once and (sv.done[i] or sv.busy[i]):
                 return self._send(410, "這首已經傳完了，或正在傳")
             sv.busy[i] = True
         try:
@@ -4000,8 +4091,10 @@ function nx(){if(i>=a.length)return;var x=document.createElement('a');x.href=a[i
 class ShareServer:
     """臨時的檔案分享服務: 只開放勾選的那幾首、要口令、每首只能下載一次"""
 
-    def __init__(self, files, cb):
-        self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0), _ShareHandler)
+    def __init__(self, files, cb, mode="lan", host="0.0.0.0"):
+        self.httpd = http.server.ThreadingHTTPServer((host, 0), _ShareHandler)
+        self.httpd.mode = mode
+        self.httpd.once = mode != "tunnel"      # 經過通道時，「傳完」只代表交給通道，朋友中途斷線要能重抓
         self.httpd.daemon_threads = True
         self.httpd.files = files
         self.httpd.done = [False] * len(files)
@@ -4034,13 +4127,16 @@ class ShareServer:
 class ShareDialog(QDialog):
     """分享到手機: 先勾選要傳的歌 → 開始傳送 → 手機掃 QR code → 一首一首下載 → 全部傳完自動關閉"""
     sig_ev = Signal(str, int)
+    sig_tun = Signal(str, str)
 
     def __init__(self, player):
         super().__init__(player)
         self.pl = player
         self.srv = None
+        self.tun = None
+        self.mode = "lan"
         self.sel = []                # [(顯示名稱, 路徑)]
-        self.setWindowTitle("📱 分享到手機")
+        self.setWindowTitle("📱 分享歌曲")
         self.resize(620, 680)
         top = QVBoxLayout(self)
         self.stack = QStackedWidget()
@@ -4094,6 +4190,14 @@ class ShareDialog(QDialog):
             self.fw_rm_cb.setChecked(bool(player.cfg.get("share_fw_remove", False)))
             self.fw_rm_cb.toggled.connect(self._fw_rm_toggled)
             v.addWidget(self.fw_rm_cb)
+        mr = QHBoxLayout()
+        mr.addWidget(QLabel("分享方式:"))
+        self.mode_box = QComboBox()
+        self.mode_box.addItem("📱 手機 / 同一個 Wi-Fi", "lan")
+        self.mode_box.addItem("🛡 Radmin VPN (朋友也要開著)", "radmin")
+        self.mode_box.addItem("🌐 外網網址 (Cloudflare，朋友不用裝東西)", "tunnel")
+        mr.addWidget(self.mode_box, 1)
+        v.addLayout(mr)
         self.go_btn = QPushButton("📤 開始傳送")
         self.go_btn.setMinimumHeight(38)
         self.go_btn.setEnabled(False)
@@ -4112,14 +4216,16 @@ class ShareDialog(QDialog):
         self.url_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.url_lbl.setWordWrap(True)
         v.addWidget(self.url_lbl)
+        self.copy_btn = QPushButton("📋 複製網址")
+        self.copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.url))
+        v.addWidget(self.copy_btn)
         self.stat_lbl = QLabel("")
         self.stat_lbl.setStyleSheet("font-size:15px;font-weight:bold;")
         self.stat_lbl.setAlignment(Qt.AlignCenter)
         v.addWidget(self.stat_lbl)
         self.done_lst = QListWidget()
         v.addWidget(self.done_lst, 1)
-        hint = QLabel("手機要和電腦連同一個 Wi-Fi，用相機或 Chrome 掃上面的 QR code。每首歌只能下載一次，全部傳完會自動關閉，"
-                      "太久沒人連也會自動關閉。第一次使用時，如果 Windows 防火牆跳出提示，請按「允許」，否則手機連不進來。")
+        self.hint_lbl = hint = QLabel("")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#9aa0b5;")
         v.addWidget(hint)
@@ -4138,6 +4244,8 @@ class ShareDialog(QDialog):
         self.tm = QTimer(self)
         self.tm.setInterval(5000)
         self.tm.timeout.connect(self._idle_check)
+        self.sig_tun.connect(self._on_tun)
+        self.url = ""
 
     # ---------- 第 1 頁 ----------
     def _filter(self, t):
@@ -4237,20 +4345,49 @@ class ShareDialog(QDialog):
                 p = it.data(Qt.UserRole)
                 if os.path.isfile(p):
                     self.sel.append((os.path.basename(p), p))
-        if not self.sel or not self._fw_check():
+        if not self.sel:
             return
+        mode, host = self.mode_box.currentData(), "0.0.0.0"
+        if mode == "radmin":
+            host = radmin_ip()
+            if not host:
+                QMessageBox.information(self, "分享歌曲", "找不到 Radmin 的位址，請先打開 Radmin VPN 並確認是「線上」。")
+                return
+        elif mode == "tunnel":
+            host = "127.0.0.1"
+            ask = QMessageBox.question(self, "外網網址",
+                                       "拿到網址的人都能下載勾選的歌，連線會經過 Cloudflare。\n"
+                                       "第一次使用會下載 cloudflared.exe (幾十 MB)。\n最多開 30 分鐘。要繼續嗎？")
+            if ask != QMessageBox.Yes:
+                return
+        if mode != "tunnel" and not self._fw_check():
+            return
+        self.mode = mode
         try:
-            self.srv = ShareServer(self.sel, lambda kind, i: self.sig_ev.emit(kind, i))
+            self.srv = ShareServer(self.sel, lambda kind, i: self.sig_ev.emit(kind, i), mode, host)
         except Exception as e:
             QMessageBox.warning(self, "分享到手機", "沒辦法開啟分享: %s" % e)
             return
-        ip = lan_ip()
-        url = "http://%s:%d/?k=%s" % (ip, self.srv.port, self.srv.token)
-        try:
-            self.qr_lbl.setPixmap(qr_pixmap(url, 7))
-        except Exception as e:
-            self.qr_lbl.setText("(QR code 產生不出來: %s)\n請在手機瀏覽器手動輸入下面的網址" % e)
-        self.url_lbl.setText(url if ip != "127.0.0.1" else "抓不到區域網路位址，請確認電腦有連上 Wi-Fi 或網路")
+        self.url = ""
+        self.copy_btn.setEnabled(False)
+        self.started = time.time()
+        self.hint_lbl.setText({
+            "lan": "手機要和電腦連同一個 Wi-Fi，用相機或 Chrome 掃 QR code。每首只能下載一次，全部傳完或太久沒人連會自動關閉。"
+                   "Windows 防火牆跳出提示請按「允許」。",
+            "radmin": "朋友要開著 Radmin VPN，而且跟你在同一個網路裡，把網址貼給他。每首只能下載一次，全部傳完會自動關閉。"
+                      "Windows 防火牆跳出提示請按「允許」。",
+            "tunnel": "把完整網址貼給朋友 (只給他本人)。下載完之前不要關這個視窗。朋友下載好了就按「停止分享」；最多開 30 分鐘。"}[mode])
+        if mode == "tunnel":
+            self.qr_lbl.clear()
+            self.url_lbl.setText("正在建立外網網址，請稍候…")
+            self.tun = Tunnel(self.srv.port, self.sig_tun.emit)
+        else:
+            ip = host if mode == "radmin" else lan_ip()
+            if ip == "127.0.0.1":
+                self.qr_lbl.clear()
+                self.url_lbl.setText("抓不到區域網路位址，請確認電腦有連上 Wi-Fi 或網路")
+            else:
+                self._show_url("http://%s:%d/?k=%s" % (ip, self.srv.port, self.srv.token))
         self.done_lst.clear()
         for name, _ in self.sel:
             self.done_lst.addItem("　" + name)
@@ -4261,6 +4398,23 @@ class ShareDialog(QDialog):
         self.tm.start()
 
     # ---------- 第 2 頁 ----------
+    def _show_url(self, url):
+        self.url = url
+        try:
+            self.qr_lbl.setPixmap(qr_pixmap(url, 7))
+        except Exception as e:
+            self.qr_lbl.setText("(QR code 產生不出來: %s)\n請複製下面的網址" % e)
+        self.url_lbl.setText(url)
+        self.copy_btn.setEnabled(True)
+
+    def _on_tun(self, kind, text):
+        if not self.srv or self.mode != "tunnel":
+            return
+        if kind == "url":
+            self._show_url("%s/?k=%s" % (text, self.srv.token))
+        else:
+            self._stop("外網分享失敗: " + text)
+
     def _update_stat(self, extra=""):
         n = sum(self.srv.httpd.done) if self.srv else getattr(self, "_last_n", 0)
         self._last_n = n
@@ -4272,7 +4426,7 @@ class ShareDialog(QDialog):
         if kind == "done":
             self.done_lst.item(i).setText("✔ " + self.sel[i][0])
             self._update_stat()
-            if all(self.srv.httpd.done):
+            if self.srv.httpd.once and all(self.srv.httpd.done):
                 QTimer.singleShot(1500, lambda: self._stop("全部傳完了，分享已自動關閉", True))
         elif kind == "fail":
             self._update_stat("(有一首中途斷線，可以重新掃 QR code 再傳)")
@@ -4280,21 +4434,27 @@ class ShareDialog(QDialog):
             self._stop("有人用錯誤的口令連太多次，為了安全已自動關閉")
 
     def _idle_check(self):
-        if self.srv and self.srv.idle() > SHARE_IDLE_S:
+        if self.srv and self.mode == "tunnel" and time.time() - self.started > TUNNEL_MAX_S:
+            self._stop("已經開了 30 分鐘，自動關閉")
+        elif self.srv and self.srv.idle() > SHARE_IDLE_S:
             self._stop("太久沒有人連進來，已自動關閉")
 
     def _stop(self, why, ok=False):
         if not self.srv:
             return
         self._update_stat()
+        if self.tun:
+            self.tun.stop()
+            self.tun = None
         self.srv.stop()
         self.srv = None
+        self.copy_btn.setEnabled(False)
         self.tm.stop()
         fw_note = self._fw_cleanup()
         self.qr_lbl.clear()
         self.qr_lbl.setText("✅ 分享已結束" if ok else "⛔ 分享已結束")
         self.qr_lbl.setStyleSheet("font-size:22px;font-weight:bold;")
-        self.url_lbl.setText(why + "。QR code 已經失效。" + fw_note)
+        self.url_lbl.setText(why + "。網址和 QR code 已經失效。" + fw_note)
         self.stop_btn.hide()
         self.again_btn.show()
 
@@ -4313,12 +4473,22 @@ class ShareDialog(QDialog):
         self.qr_lbl.setStyleSheet("")
         self.stack.setCurrentIndex(0)
 
-    def closeEvent(self, e):
+    def _shutdown(self):
+        if self.tun:
+            self.tun.stop()
+            self.tun = None
         if self.srv:
             self.srv.stop()
             self.srv = None
             self._fw_cleanup()                  # 分享到一半直接關視窗，也一樣照勾選處理
         self.tm.stop()
+
+    def reject(self):              # 按 Esc 也要關掉分享，不能讓它偷偷開著
+        self._shutdown()
+        super().reject()
+
+    def closeEvent(self, e):
+        self._shutdown()
         super().closeEvent(e)
 
 
@@ -5711,6 +5881,8 @@ class Player(QWidget):
         QLabel#sub {{ color: {sub}; }}
         QProgressBar {{ background: rgba(255,255,255,40); border: none; border-radius: 4px; max-height: 8px; }}
         QProgressBar::chunk {{ background: {acc}; border-radius: 4px; }}
+        QDialog QProgressBar {{ min-height: 22px; max-height: 22px; border-radius: 6px; text-align: center; color: #ffffff; font-weight: bold; background: rgba(0,0,0,90); }}
+        QDialog QProgressBar::chunk {{ background: #9a6a08; border-radius: 6px; }}
         QDialog {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); }}
         QTabWidget::pane {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); border: 1px solid rgba(255,255,255,40); border-radius: 6px; }}
         QTabWidget QStackedWidget > QWidget {{ background-color: rgb({min(255,r+22)},{min(255,g+22)},{min(255,b+22)}); }}
