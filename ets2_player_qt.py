@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 52     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 53     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -3918,30 +3918,19 @@ class Tunnel:
                 self.proc.kill()
 
 
-FW_RULE = "TruckPlayerShare"
-
-
-def fw_prog():
-    return os.path.abspath(sys.executable)           # EXE 版是 EXE 本身；直接跑 .py 時是 python.exe (規則是依「程式路徑」開放，不用管連接埠)
+FW_RULE = "TruckPlayerSharePort"
+SHARE_PORTS = range(47800, 47810)        # 分享固定用這幾個埠，防火牆規則認埠不認程式路徑 (路徑有特殊字元的電腦也加得進去)
+FW_PORTS = "%d-%d" % (SHARE_PORTS[0], SHARE_PORTS[-1])
 
 
 def fw_rule_exists():
-    """Windows 防火牆有沒有這支程式的規則。回傳 True / False；非 Windows 或查不出來回傳 None (不要擋人)"""
+    """Windows 防火牆有沒有分享用的規則。回傳 True / False；非 Windows 或查不出來回傳 None (不要擋人)"""
     if os.name != "nt":
         return None
     try:
-        r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FW_RULE, "verbose"],
+        r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=" + FW_RULE],
                            capture_output=True, creationflags=0x08000000, timeout=15)
-        if r.returncode != 0:
-            return False
-        prog = fw_prog().lower()
-        for enc in ("oem", "mbcs", "utf-8"):               # netsh 輸出用的是主控台的 OEM 代碼頁，不一定是 mbcs；每種都試試，路徑有出現就算有
-            try:
-                if prog in r.stdout.decode(enc, "replace").lower():
-                    return True
-            except Exception:
-                pass
-        return False
+        return r.returncode == 0 and FW_PORTS.encode() in r.stdout
     except Exception:
         return None
 
@@ -3965,11 +3954,11 @@ def _fw_elevated(args, want_exists):
 
 
 def fw_add_rule():
-    """加入防火牆規則: 只針對這支程式、TCP、私人 / 公用網路，而且只接受「同一個區域網路 (localsubnet)」的設備。回傳是否成功"""
+    """加入防火牆規則: 只開分享用的 TCP 埠、私人 / 公用網路，而且只接受「同一個區域網路 (localsubnet)」的設備。回傳是否成功"""
     if os.name != "nt":
         return True
-    return _fw_elevated('advfirewall firewall add rule name="%s" dir=in action=allow program="%s" enable=yes profile=private,public protocol=TCP remoteip=localsubnet'
-                        % (FW_RULE, fw_prog()), True)
+    return _fw_elevated('advfirewall firewall add rule name="%s" dir=in action=allow enable=yes profile=private,public protocol=TCP localport=%s remoteip=localsubnet'
+                        % (FW_RULE, FW_PORTS), True)
 
 
 def fw_remove_rule():
@@ -4131,11 +4120,24 @@ function nx(){if(i>=a.length)return;var x=document.createElement('a');x.href=a[i
             sv.busy[i] = False
 
 
+class _ShareHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = False      # Windows 上開著的話，會跟別的程式搶到同一個埠
+
+
 class ShareServer:
     """臨時的檔案分享服務: 只開放勾選的那幾首、要口令、每首只能下載一次"""
 
     def __init__(self, files, cb, mode="lan", host="0.0.0.0"):
-        self.httpd = http.server.ThreadingHTTPServer((host, 0), _ShareHandler)
+        if mode == "tunnel":                    # 外網網址只走本機，不需要固定埠
+            self.httpd = http.server.ThreadingHTTPServer((host, 0), _ShareHandler)
+        else:
+            for port in SHARE_PORTS:
+                try:
+                    self.httpd = _ShareHTTPServer((host, port), _ShareHandler)
+                    break
+                except OSError:
+                    if port == SHARE_PORTS[-1]:
+                        raise
         self.httpd.mode = mode
         self.httpd.once = mode != "tunnel"      # 經過通道時，「傳完」只代表交給通道，朋友中途斷線要能重抓
         self.httpd.daemon_threads = True
@@ -4221,7 +4223,7 @@ class ShareDialog(QDialog):
                 r.addWidget(b)
         if os.name == "nt":
             b = QPushButton("🛡 防火牆")
-            b.setToolTip("手機連不進來時按這個: 加入 / 移除 Windows 防火牆「允許這個程式接受連入」的規則")
+            b.setToolTip("手機連不進來時按這個: 加入 / 移除 Windows 防火牆「允許手機連到分享用連接埠」的規則")
             b.clicked.connect(self._fw_menu)
             r.addWidget(b)
         r.addStretch(1)
@@ -4328,7 +4330,7 @@ class ShareDialog(QDialog):
             return True
         box = QMessageBox(self)
         box.setWindowTitle("分享到手機")
-        box.setText("要讓手機連得進來，Windows 防火牆需要加一條「允許這個程式接受連入連線」的規則。\n\n"
+        box.setText("要讓手機連得進來，Windows 防火牆需要加一條「允許手機連到分享用的連接埠」的規則。\n\n"
                     "按「加入」後會跳出 Windows 的系統權限視窗，請按「是」。只會加這一條，之後不會再問；"
                     "分享時還要有 QR code 裡的口令才進得來，只在你按「開始傳送」到結束之間才會開著。")
         b_add = box.addButton("加入", QMessageBox.AcceptRole)
