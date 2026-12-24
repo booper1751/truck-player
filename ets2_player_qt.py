@@ -27,7 +27,7 @@ def _setup_ssl():
 
 _setup_ssl()
 
-VERSION = 50     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
+VERSION = 52     # 版本號 (整數)。每次發新版請把這個數字加 1，自動更新就是靠它判斷有沒有新版
 UPDATE_DEFAULT_FILE = "ets2_player_qt.py"     # 只填「帳號/倉庫」時，預設去倉庫抓的檔名
 UPDATE_SRC_DEFAULT = ""     # 這裡請維持空白！帳號與網址放在程式旁邊的 update_source.json (不要上傳到 GitHub、不要給別人)，程式碼裡就看不到你的帳號
 UPDATE_CHECK_MIN = 30       # 程式開著時，每隔幾分鐘再檢查一次有沒有新版
@@ -3842,6 +3842,18 @@ def cloudflared_path():
     return path
 
 
+def dns_ready(host):
+    """用 Cloudflare 的 HTTPS DNS 查網址生效了沒 (不經過本機 DNS，才不會讓電腦記住「查不到」)。查不了回傳 None"""
+    try:
+        req = urllib.request.Request("https://cloudflare-dns.com/dns-query?type=A&name=" + host,
+                                     headers={"accept": "application/dns-json", "User-Agent": "TruckPlayer"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            d = json.load(r)
+        return d.get("Status") == 0 and bool(d.get("Answer"))
+    except Exception:
+        return None
+
+
 class Tunnel:
     """在背景開一條 Cloudflare Quick Tunnel。cb("url", 網址) 或 cb("fail", 原因)"""
 
@@ -3849,6 +3861,7 @@ class Tunnel:
         self.port, self.cb = port, cb
         self.proc = None
         self.closed = False
+        self.ready = False
         self.lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -3858,22 +3871,45 @@ class Tunnel:
             with self.lock:
                 if self.closed:
                     return
-                self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:%d" % self.port],
+                self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2",     # http2 走 TCP，很多網路會擋預設的 UDP
+                                              "--url", "http://127.0.0.1:%d" % self.port],
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              text=True, encoding="utf-8", errors="replace",
                                              creationflags=0x08000000 if os.name == "nt" else 0)
                 atexit.register(self.stop)
-            got = False
+            threading.Timer(60, self._timeout).start()
+            url, registered = None, False
             for line in self.proc.stdout:              # 要一直讀，不然它的輸出塞滿會卡住
                 m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line)
-                if m and not got:
-                    got = True
-                    self.cb("url", m.group(0))
+                if m:
+                    url = m.group(0)
+                registered = registered or "Registered tunnel connection" in line
+                if url and registered and not self.ready:
+                    self.ready = True                  # 通道連上了，另一個執行緒等網址生效
+                    threading.Thread(target=self._announce, args=(url,), daemon=True).start()
             if not self.closed:
-                self.cb("fail", "通道中斷了" if got else "建立不了通道 (請確認網路，或晚點再試)")
+                self.cb("fail", "通道中斷了" if self.ready else "建立不了通道 (請確認網路或防毒軟體，或晚點再試)")
         except Exception as e:
             if not self.closed:
                 self.cb("fail", str(e))
+
+    def _timeout(self):
+        if not self.ready and not self.closed:
+            self.cb("fail", "等了 60 秒通道還是連不上 (可能被網路或防毒軟體擋住)")
+
+    def _announce(self, url):
+        host = url.split("//")[1]
+        for _ in range(30):                            # 最多再等約 60 秒
+            ok = dns_ready(host)
+            if ok or self.closed:
+                break
+            if ok is None:                             # 查不了就固定等一段時間
+                time.sleep(20)
+                break
+            time.sleep(2)
+        time.sleep(5)
+        if not self.closed:
+            self.cb("url", url)
 
     def stop(self):
         with self.lock:
@@ -4028,11 +4064,18 @@ body{font-family:system-ui,sans-serif;background:#16181f;color:#eee;margin:0;pad
 h2{margin:6px 0 12px}ul{list-style:none;padding:0}li{padding:12px 4px;border-bottom:1px solid #2c3040;word-break:break-all}
 a{color:#9db7ff;text-decoration:none;font-size:17px}li.ok{color:#7ddc8a}small{color:#8a90a6}
 button{background:#6c63ff;color:#fff;border:0;border-radius:10px;padding:14px 18px;font-size:17px;width:100%%;margin:8px 0}
-p{color:#9aa0b5;font-size:14px}</style></head><body>
-<h2>🎵 分享歌曲</h2><button id="all">全部下載 (%d 首)</button>
+p{color:#9aa0b5;font-size:14px}
+input{box-sizing:border-box;width:100%%;background:#232733;color:#eee;border:1px solid #3a3f52;border-radius:10px;padding:12px;font-size:17px;margin:4px 0}</style></head><body>
+<h2>🎵 分享歌曲</h2><input id="q" type="search" placeholder="🔍 搜尋歌名…" autocomplete="off"><button id="all">全部下載 (%d 首)</button>
 <p>點歌名可以一首一首下載。「全部下載」時，Chrome 可能會問要不要允許下載多個檔案，請按允許。%s</p>
-<ul>%s</ul>
-<script>document.getElementById('all').onclick=function(){var a=document.querySelectorAll('a.dl'),i=0;
+<p id="none" hidden>找不到符合的歌</p><ul>%s</ul>
+<script>var q=document.getElementById('q'),all=document.getElementById('all'),li=document.querySelectorAll('li');
+function shown(){return Array.prototype.filter.call(document.querySelectorAll('a.dl'),function(a){return !a.parentNode.hidden;});}
+q.oninput=function(){var t=q.value.trim().toLowerCase(),n=0;
+for(var j=0;j<li.length;j++){var e=li[j].querySelector('a')||li[j];li[j].hidden=e.textContent.toLowerCase().indexOf(t)<0;if(!li[j].hidden)n++;}
+document.getElementById('none').hidden=n>0;
+all.textContent=(t?'下載搜尋到的 (':'全部下載 (')+shown().length+' 首)';};
+all.onclick=function(){var a=shown(),i=0;
 function nx(){if(i>=a.length)return;var x=document.createElement('a');x.href=a[i].href;x.download='';document.body.appendChild(x);x.click();x.remove();i++;setTimeout(nx,1500);}nx();};</script>
 </body></html>""" % (sum(1 for d in sv.done if not (d and sv.once)), "每首歌只能下載一次。" if sv.once else "分享停止前可以重複下載。", "".join(rows))
         self._send(200, page, "text/html; charset=utf-8")
@@ -4379,7 +4422,7 @@ class ShareDialog(QDialog):
             "tunnel": "把完整網址貼給朋友 (只給他本人)。下載完之前不要關這個視窗。朋友下載好了就按「停止分享」；最多開 30 分鐘。"}[mode])
         if mode == "tunnel":
             self.qr_lbl.clear()
-            self.url_lbl.setText("正在建立外網網址，請稍候…")
+            self.url_lbl.setText("正在建立外網網址並確認可以連線，大約要 10 秒到 1 分鐘，請稍候…")
             self.tun = Tunnel(self.srv.port, self.sig_tun.emit)
         else:
             ip = host if mode == "radmin" else lan_ip()
